@@ -13,12 +13,12 @@ Eine PWA braucht HTTPS. Den Ordner auf GitHub Pages, Netlify oder Vercel hochlad
 
 ## Echte Daten: Server mit Schulmanager-Login
 Der Ordner `server/` enthält einen kleinen Python-Server. Er meldet sich mit deinen Zugangsdaten bei
-Schulmanager an und liefert Stundenplan, Klausuren und Hausaufgaben an die App. Dafür nutzt er die
-[Schulmanager-API](https://github.com/SchmueI/Schulmanager-API) (GPL-3.0). Die steuert einen
-unsichtbaren Chrome-Browser.
+Schulmanager an und liefert Stundenplan, Klausuren und Hausaufgaben an die App. Er meldet sich in einem
+unsichtbaren Chrome an und nutzt dann dieselbe JSON-Schnittstelle (`/api/calls`) wie die Schulmanager-Webseite.
+Die Idee stammt von der [Schulmanager-API](https://github.com/SchmueI/Schulmanager-API).
 
     cd server
-    ./setup.sh     # einmalig: Bibliothek + Pakete
+    ./setup.sh     # einmalig: Pakete
     ./run.sh       # startet auf http://localhost:8787
 
 Danach in der App: Zahnrad > „Mit Schulmanager anmelden“, Server-Adresse `http://localhost:8787`.
@@ -27,8 +27,9 @@ Beim ersten Login lädt Selenium einmalig Chrome herunter (dauert 1–3 Minuten)
 - Das Passwort wird nicht gespeichert. Der Server hält nur die Sitzungs-Cookies pro Konto in `server/data/`.
 - Der Server fragt Schulmanager höchstens alle 10 Minuten pro Woche ab (`SM_CACHE_SECONDS`).
 - Fehlstunden liefert die Bibliothek nicht. Das Stats-Pack zeigt mit echten Daten nur Entfall, EVA und Quests.
-- Wie Entfall, EVA und Vertretung erkannt werden, steht in `parse_cell()` in `server/app.py`.
-  Grundlage ist das Textformat der Bibliothek. Mit echten Daten ist das noch ungetestet.
+- Wie Entfall, EVA und Vertretung erkannt werden, steht in `lesson()` in `server/app.py`.
+  EVA erkennt der Server am Kommentar „Eigenverantwortliches Arbeiten“ bzw. „Aufgaben im Team“.
+  Entfall ist mit echten Daten noch nicht gesehen und deshalb geschätzt.
 
 ### Fürs Handy
 `localhost` erreicht nur dieser Rechner. Fürs Handy muss der Server per HTTPS im Netz laufen,
