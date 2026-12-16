@@ -85,6 +85,52 @@ class _InitShim:
 sm_login.init = _InitShim
 
 
+def _body(d):
+    try:
+        return " ".join(d.find_element(By.TAG_NAME, "body").text.split())
+    except Exception:
+        return ""
+
+
+def _logged_in(d):
+    url = d.current_url or ""
+    if "#/login" not in url and "login.schulmanager-online.de" in url:
+        return True
+    return bool(d.find_elements(By.TAG_NAME, "widgets-container"))
+
+
+ERR_SEL = ".alert-danger, .alert-warning, .text-danger, .invalid-feedback, .toast-error, [role=alert]"
+
+
+def password_login(d, email, password):
+    """Eigene Anmeldung, weil die Erfolgsprüfung der Bibliothek (accountDropdown)
+    nicht mehr zur aktuellen Seite passt. Gibt (ok, grund) zurück."""
+    d.get(LOGIN_URL)
+    WebDriverWait(d, 20).until(EC.presence_of_element_located((By.ID, "emailOrUsername")))
+    time.sleep(0.5)
+    u, p = d.find_element(By.ID, "emailOrUsername"), d.find_element(By.ID, "password")
+    u.clear(); u.send_keys(email)
+    p.clear(); p.send_keys(password)
+    btn = [b for b in d.find_elements(By.CSS_SELECTOR, "button[type=submit]") if b.is_displayed() and "Einloggen" in (b.text or "")]
+    (btn[0].click() if btn else p.submit())
+    end = time.time() + 25
+    while time.time() < end:
+        time.sleep(0.5)
+        if _logged_in(d):
+            return True, ""
+        errs = [e.text.strip() for e in d.find_elements(By.CSS_SELECTOR, ERR_SEL) if e.is_displayed() and e.text.strip()]
+        if errs:
+            return False, errs[0][:200]
+    try:
+        os.makedirs(os.path.join(DATA, "debug"), exist_ok=True)
+        d.save_screenshot(os.path.join(DATA, "debug", "login-fail.png"))
+        with open(os.path.join(DATA, "debug", "login-fail.txt"), "w") as f:
+            f.write(d.current_url + "\n" + _body(d))
+    except Exception:
+        pass
+    return False, "Keine Antwort nach dem Einloggen (Seite: " + (d.current_url or "?").split("#", 1)[-1][:40] + ")"
+
+
 def cookie_login(d):
     """Bestehende Sitzung aus dem Profil nutzen. Kein Passwort nötig."""
     d.get(LOGIN_URL)
@@ -322,13 +368,13 @@ def api_login(b: LoginBody):
         shutil.rmtree(os.path.join(DATA, "profiles", profile), ignore_errors=True)
         d = make_driver(profile)
         try:
-            ok, d = sm_login.login(d, email, b.password)
+            ok, why = password_login(d, email, b.password)
         except Exception:
             quit_driver(d)
             raise HTTPException(502, "Schulmanager nicht erreichbar")
         if not ok:
             quit_driver(d)
-            raise HTTPException(401, "E-Mail oder Passwort falsch")
+            raise HTTPException(401, f"Schulmanager sagt: {why}" if why else "Anmeldung fehlgeschlagen")
         s["driver"], s["last"], s["cache"] = d, time.time(), {}
     token = secrets.token_urlsafe(32)
     with LOCK:
