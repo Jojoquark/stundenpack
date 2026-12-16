@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Stundenpack</title>
+<meta name="claude:search" content="Stundenpack ist eine installierbare Stundenplan-App im Stil eines Sammelkarten-Spiels. Jeder Schultag ist ein Pack, das man aufreißt; jede Stunde ist eine Karte, EVA-Stunden sind mythische Holo-Karten. Änderungen wie Entfall kommen als Update-Pack mit großer Animation, dazu Stats-Packs und Hausaufgaben als Quests mit XP und Level.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Stundenpack">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=8">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-flame" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2c1 3.2-.6 5-2 6.6C8.6 10.2 7 12 7 14.6A5 5 0 0 0 12 20a5 5 0 0 0 5-5.2c0-1.8-.8-3.2-1.7-4.3-.2 1.3-.9 2.3-2 2.8.6-3.6-.3-8.3-1.3-11.3Z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.4-2.5 1a7 7 0 0 0-1.7-1L15 3.3h-4l-.4 2.7a7 7 0 0 0-1.7 1l-2.5-1-2 3.4L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.4 2.5-1c.5.4 1.1.8 1.7 1l.4 2.7h4l.4-2.7c.6-.2 1.2-.6 1.7-1l2.5 1 2-3.4L19.4 13ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z" transform="translate(-1 0)"/></symbol>
+  <symbol id="i-week" viewBox="0 0 24 24"><path fill="currentColor" d="M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 2v14h10V5H7Zm2 3h6v2H9V8Zm0 4h6v2H9v-2Z"/></symbol>
+  <symbol id="i-quest" viewBox="0 0 24 24"><path fill="currentColor" d="M9.6 16.2 5.4 12l-1.4 1.4 5.6 5.6L20 8.6l-1.4-1.4-9 9Z"/></symbol>
+  <symbol id="i-stats" viewBox="0 0 24 24"><path fill="currentColor" d="M4 20V10h3v10H4Zm6.5 0V4h3v16h-3ZM17 20v-7h3v7h-3Z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path fill="currentColor" d="m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4 6.4 5Z"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.4-2h-4.8a2.5 2.5 0 0 0 2.4 2Zm7-6V11a7 7 0 0 0-5.5-6.8V3h-3v1.2A7 7 0 0 0 5 11v5l-2 2v1h18v-1l-2-2Z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 14 10l8 2-8 2-2 8-2-8-8-2 8-2 2-8Z"/></symbol>
+</svg>
+
+<div id="app">
+  <header class="top">
+    <div class="brand"><span class="mark"></span><b>Stundenpack</b></div>
+    <div class="hud">
+      <span class="pill streak" id="streak" title="Tage in Folge"><svg><use href="#i-flame"/></svg><b>1</b></span>
+      <button class="lvl" id="lvlBtn" aria-label="Level"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" class="trk"/><circle cx="20" cy="20" r="17" class="arc" id="lvlArc"/></svg><b id="lvlNum">1</b></button>
+      <button class="icon" id="gear" aria-label="Einstellungen"><svg><use href="#i-gear"/></svg></button>
+    </div>
+  </header>
+
+  <main>
+    <section id="v-woche" class="view on"></section>
+    <section id="v-quests" class="view"></section>
+    <section id="v-stats" class="view"></section>
+  </main>
+
+  <nav class="tabs">
+    <button data-v="woche" class="on"><svg><use href="#i-week"/></svg><span>Woche</span><i class="dot" id="dotW"></i></button>
+    <button data-v="quests"><svg><use href="#i-quest"/></svg><span>Quests</span><i class="dot" id="dotQ"></i></button>
+    <button data-v="stats"><svg><use href="#i-stats"/></svg><span>Stats</span><i class="dot" id="dotS"></i></button>
+  </nav>
+</div>
+
+<div id="ov" class="ov" hidden></div>
+<div id="sheet" class="sheet" hidden></div>
+<div id="toasts"></div>
+<canvas id="fx"></canvas>
+
+<script src="app.js?v=8"></script>
+</body>
+</html>
