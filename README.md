@@ -11,14 +11,29 @@ Eine PWA braucht HTTPS. Den Ordner auf GitHub Pages, Netlify oder Vercel hochlad
 - Android/Chrome: Menü > „App installieren“
 - iPhone/Safari: Teilen > „Zum Home-Bildschirm“ (Benachrichtigungen gehen auf iOS nur in der installierten App)
 
-## Daten
-Alle Stunden, Lehrer und Zahlen sind Beispieldaten (`Source` in app.js).
-Echte Daten: https://github.com/SchmueI/Schulmanager-API ist ein Python-Selenium-Scraper
-(Login mit E-Mail/Passwort, Chrome nötig). Er läuft nur auf einem Server, nicht im Browser.
-Ein kleiner Server müsste ihn aufrufen und JSON im Format von `Source.fetch()` liefern:
+## Echte Daten: Server mit Schulmanager-Login
+Der Ordner `server/` enthält einen kleinen Python-Server. Er meldet sich mit deinen Zugangsdaten bei
+Schulmanager an und liefert Stundenplan, Klausuren und Hausaufgaben an die App. Dafür nutzt er die
+[Schulmanager-API](https://github.com/SchmueI/Schulmanager-API) (GPL-3.0). Die steuert einen
+unsichtbaren Chrome-Browser.
 
-    { "wk": "2026-51", "ch": { "Tag-Stunde": { "type": "entfall|eva|vertretung|raum", "t": "...", "r": "...", "note": "..." } },
-      "stats": { "fehl": 6, "unent": 0, "versp": 1 } }
+    cd server
+    ./setup.sh     # einmalig: Bibliothek + Pakete
+    ./run.sh       # startet auf http://localhost:8787
+
+Danach in der App: Zahnrad > „Mit Schulmanager anmelden“, Server-Adresse `http://localhost:8787`.
+Beim ersten Login lädt Selenium einmalig Chrome herunter (dauert 1–3 Minuten).
+
+- Das Passwort wird nicht gespeichert. Der Server hält nur die Sitzungs-Cookies pro Konto in `server/data/`.
+- Der Server fragt Schulmanager höchstens alle 10 Minuten pro Woche ab (`SM_CACHE_SECONDS`).
+- Fehlstunden liefert die Bibliothek nicht. Das Stats-Pack zeigt mit echten Daten nur Entfall, EVA und Quests.
+- Wie Entfall, EVA und Vertretung erkannt werden, steht in `parse_cell()` in `server/app.py`.
+  Grundlage ist das Textformat der Bibliothek. Mit echten Daten ist das noch ungetestet.
+
+### Fürs Handy
+`localhost` erreicht nur dieser Rechner. Fürs Handy muss der Server per HTTPS im Netz laufen,
+z. B. mit dem `Dockerfile` auf Render, Railway oder Fly.io (Volume auf `/data`).
+Die Adresse der GitHub-Pages-Seite muss in `ALLOWED_ORIGINS` stehen (Standard: jojoquark.github.io).
 
 ## Benachrichtigungen
 Die App prüft alle 30 s und beim Öffnen auf Änderungen. Für Benachrichtigungen bei geschlossener App

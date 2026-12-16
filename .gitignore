@@ -1,2 +1,6 @@
 .claude/
 .DS_Store
+server/data/
+server/.venv/
+server/Schulmanager-API/
+__pycache__/

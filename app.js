@@ -57,15 +57,18 @@ const DS = ['Mo', 'Di', 'Mi', 'Do', 'Fr'];
 const PACKC = [['#6d7bff', '#252a85'], ['#ff6b9a', '#6e1842'], ['#ffb547', '#8f3f06'], ['#2dd4bf', '#0c514c'], ['#a78bfa', '#43237f']];
 const RAR = { common: 'Gewöhnlich', unc: 'Ungewöhnlich', rare: 'Selten', legend: 'Legendär', myth: 'Mythisch' };
 const RANK = { common: 0, unc: 1, rare: 2, legend: 3, myth: 4 };
+const PAL = ['#ff6b6b', '#4c8dff', '#ffb020', '#22d3ee', '#a3e635', '#34d399', '#f59e0b', '#8b7bff', '#fb7185', '#f472b6', '#60a5fa', '#c4b5fd'];
+const colorOf = k => SUB[k] ? SUB[k].c : PAL[[...String(k || '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % PAL.length];
+const nameOf = (k, n) => SUB[k] ? SUB[k].n : (n || k || 'Fach');
 const TYPE2RAR = { normal: 'common', raum: 'unc', vertretung: 'rare', entfall: 'legend', eva: 'myth' };
 const rarOf = t => TYPE2RAR[t] || 'common';
 const HOLO = ['#ff6ad5', '#c774e8', '#ad8cff', '#94d0ff', '#6ff7c8', '#fff59e', '#ffb36b'];
 const RCOL = { common: ['#8a90a2', '#c9cdd8'], unc: ['#2dd4bf', '#99f6e4', '#fff'], rare: ['#4c8dff', '#8db6ff', '#fff'], legend: ['#ffb020', '#ffe08a', '#ff7a1a', '#fff'], myth: HOLO };
 
 /* ================= datenquelle =================
-   Beispiel-"Server" im localStorage. Für echte Daten: Source.fetch()
-   gegen einen eigenen Proxy austauschen, der dasselbe Format liefert:
-   { wk, ch: { "Tag-Stunde": { type, t?, r?, note? } }, stats: { fehl, unent, versp } } */
+   Ohne Login: Beispiel-"Server" im localStorage.
+   Mit Login: eigener Server (server/app.py) liefert
+   { wk, days: [[{ h, k, n, t, r, type, note?, ot?, or?, ts?, te? }] x5], exams, homework, stats } */
 function randomChanges() {
   const ch = {}, n = 2 + Math.floor(Math.random() * 3);
   for (let j = 0; j < n; j++) {
@@ -75,6 +78,17 @@ function randomChanges() {
   }
   return ch;
 }
+function mockDays(m) {
+  return PLAN.map((day, d) => day.map((k, i) => {
+    const h = i + 1, ch = (m.ch || {})[`${d}-${h}`], b = SUB[k];
+    const L = { h, k, n: b.n, t: (ch && ch.t) || b.t, r: (ch && ch.r) || b.r, type: ch ? ch.type : 'normal' };
+    if (ch && ch.note) L.note = ch.note;
+    if (ch && ch.t) L.ot = b.t;
+    if (ch && ch.r) L.or = b.r;
+    return L;
+  }));
+}
+const real = () => !!(S.api && S.api.token);
 const Source = {
   init(wk) {
     let s = LS.get('sp.server', null);
@@ -83,13 +97,16 @@ const Source = {
     LS.set('sp.server', s);
     return s;
   },
-  async fetch() { return LS.get('sp.server', null); },
+  async fetch(W) {
+    if (!real()) { const m = LS.get('sp.server', null); return m && { days: mockDays(m), stats: m.stats }; }
+    const r = await fetch(`${S.api.url}/api/week?start=${ymd(W.ws)}`, { headers: { Authorization: 'Bearer ' + S.api.token } });
+    if (r.status === 401) { const e = new Error('auth'); e.auth = true; throw e; }
+    if (!r.ok) throw new Error('Server ' + r.status);
+    return r.json();
+  },
 };
 function resolve(srv, d) {
-  return PLAN[d].map((k, i) => {
-    const h = i + 1, ch = (srv.ch || {})[`${d}-${h}`], s = SUB[k];
-    return { d, h, k, type: ch ? ch.type : 'normal', t: (ch && ch.t) || s.t, r: (ch && ch.r) || s.r, note: (ch && ch.note) || '' };
-  });
+  return ((srv && srv.days && srv.days[d]) || []).map(x => ({ ...x, d, k: x.k || '?', n: nameOf(x.k, x.n) }));
 }
 
 /* ================= state ================= */
@@ -98,9 +115,10 @@ const S = Object.assign({
   statsKey: null, statsPending: false, statsCards: null,
   xp: 260, hw: null, badges: {}, streak: { n: 0, last: null }, pulls: { common: 0, unc: 0, rare: 0, legend: 0, myth: 0 },
   mute: false, notif: false, tab: 'woche',
-  exams: null, examNote: {}, wheelDay: null, dbl: false,
+  exams: null, examNote: {}, wheelDay: null, dbl: false, api: null,
 }, LS.get('sp.state', {}));
 const save = () => LS.set('sp.state', S);
+let SRV = real() ? LS.get('sp.real', null) : null;
 
 if (!S.hw) {
   const t = today();
@@ -133,9 +151,10 @@ function curWeek() {
   return { ws, key: `${y}-${w}`, kw: w };
 }
 function ensureWeek() {
-  const W = curWeek(), srv = Source.init(W.key);
+  const W = curWeek();
+  if (!real()) Source.init(W.key);
   if (S.wk !== W.key) { S.wk = W.key; S.opened = []; S.seen = {}; S.upd = null; S.sel = null; save(); }
-  return { W, srv };
+  return { W };
 }
 function todayIdx(W) { const n = Math.round((today() - W.ws) / 864e5); return n >= 0 && n < 5 ? n : -1; }
 
@@ -302,12 +321,13 @@ function levelUp(l) {
 
 /* ================= cards ================= */
 function lessonCard(L, from) {
-  const s = SUB[L.k], rar = rarOf(L.type);
-  const c = { rar, num: L.h, tt: s.n, l1: `${L.t} · ${L.r}`, l2: `${T0[L.h - 1]}–${T1[L.h - 1]}`, tag: RAR[rar], c: s.c, sym: L.k };
-  if (L.type === 'entfall') { c.tt = 'Frei!'; c.l1 = `${s.n} entfällt`; c.tag = 'Entfall'; }
+  const rar = rarOf(L.type), n = nameOf(L.k, L.n);
+  const ts = L.ts || T0[L.h - 1] || '', te = L.te || T1[L.h - 1] || '';
+  const c = { rar, num: L.h, tt: n, l1: [L.t, L.r].filter(Boolean).join(' · '), l2: ts ? `${ts}–${te}` : '', tag: RAR[rar], c: colorOf(L.k), sym: String(L.k).slice(0, 3) };
+  if (L.type === 'entfall') { c.tt = 'Frei!'; c.l1 = `${n} entfällt`; c.tag = 'Entfall'; }
   if (L.type === 'eva') { c.l1 = 'Eigenverantwortliches Arbeiten'; c.l2 = L.note || c.l2; c.tag = 'EVA'; }
-  if (L.type === 'vertretung') { c.l1 = `Vertretung: ${L.t}`; c.tag = 'Vertretung'; }
-  if (L.type === 'raum') { c.l1 = `Raum ${L.r} statt ${s.r}`; c.tag = 'Raumänderung'; }
+  if (L.type === 'vertretung') { c.l1 = `Vertretung: ${L.t}${L.note ? ` (${L.note})` : ''}`; c.tag = 'Vertretung'; }
+  if (L.type === 'raum') { c.l1 = L.or ? `Raum ${L.r} statt ${L.or}` : `Neuer Raum: ${L.r}`; c.tag = 'Raumänderung'; }
   if (from) { c.was = `vorher ${from === 'normal' ? 'normal' : RAR[rarOf(from)]}`; c.foot = `${DS[L.d]} · ${L.h}. Std`; }
   return c;
 }
@@ -605,13 +625,16 @@ const Pack = {
 
 /* ================= actions ================= */
 async function openDay(d, chain) {
-  const { W, srv } = ensureWeek();
+  const { W } = ensureWeek();
   if (S.opened.includes(d)) return;
-  const L = resolve(srv, d), cards = L.map(x => lessonCard(x));
+  if (!SRV || SRV._wk !== W.key) await sync();
+  if (!SRV) { toast('Keine Daten', 'Der Server ist gerade nicht erreichbar.', true); return; }
+  const L = resolve(SRV, d);
+  const cards = L.length ? L.map(x => lessonCard(x)) : [{ rar: 'legend', num: '–', tt: 'Schulfrei', l1: 'Heute kein Unterricht', l2: '', tag: 'Frei', c: '#ffb020', sym: '' }];
   const xp = 10 + cards.filter(c => c.rar === 'myth').length * 40 + cards.filter(c => c.rar === 'legend').length * 15 + cards.filter(c => c.rar === 'rare').length * 5;
   const rest = [0, 1, 2, 3, 4].filter(x => x !== d && !S.opened.includes(x));
   const r = await Pack.open({
-    kind: 'day', p1: PACKC[d][0], p2: PACKC[d][1], label: DS[d], name: DAYS[d], packSub: `${dm(addDays(W.ws, d))} · ${L.length} Karten`,
+    kind: 'day', p1: PACKC[d][0], p2: PACKC[d][1], label: DS[d], name: DAYS[d], packSub: `${dm(addDays(W.ws, d))} · ${cards.length} ${cards.length === 1 ? 'Karte' : 'Karten'}`,
     title: `${DAYS[d]}-Pack`, sub: `KW ${W.kw}`, cards, xp, nextLabel: chain && rest.length ? `${DS[rest[0]]}-Pack` : '',
   });
   if (!r) return;
@@ -628,7 +651,12 @@ async function openUpdate() {
   const items = S.upd.items, cards = items.map(x => lessonCard(x.L, x.from));
   const r = await Pack.open({ kind: 'update', p1: '#2b2b33', p2: '#060608', label: 'Update', name: 'Inhalt unbekannt', packSub: 'Gedrückt halten', title: 'Update-Pack', sub: 'Dein Stundenplan hat sich verändert', cards, xp: 25 });
   if (!r) return;
-  items.forEach(x => { if (S.seen[x.d]) S.seen[x.d][x.L.h - 1] = x.L; S.sel = x.d; });
+  items.forEach(x => {
+    const a = S.seen[x.d]; if (!a) return;
+    const i = a.findIndex(y => y.h === x.L.h);
+    if (i >= 0) a[i] = x.L; else { a.push(x.L); a.sort((p, q) => p.h - q.h); }
+    S.sel = x.d;
+  });
   cards.forEach(c => S.pulls[c.rar]++);
   if (cards.some(c => c.rar === 'myth')) badge('eva');
   S.upd = null; badge('update'); save(); render(); gainXP(25, r.origin);
@@ -636,25 +664,25 @@ async function openUpdate() {
 }
 
 function statCards(srv) {
-  const st = srv.stats, all = Object.values(S.seen).flat();
+  const st = srv && srv.stats, all = Object.values(S.seen).flat();
   const ent = all.filter(x => x.type === 'entfall').length, eva = all.filter(x => x.type === 'eva').length;
   const hT = S.hw.length, hD = S.hw.filter(h => h.done).length, q = hT ? Math.round(hD / hT * 100) : 0;
   const mk = (big, tt, l1, rar, tag, top) => ({ stat: true, big: String(big), tt, l1, rar, tag: tag || RAR[rar], top });
   return [
-    mk(st.fehl, 'Fehlstunden', 'dieses Halbjahr', st.fehl === 0 ? 'myth' : st.fehl <= 5 ? 'rare' : st.fehl <= 15 ? 'unc' : 'common', st.fehl === 0 ? 'Perfekt' : null, 'Anwesenheit'),
+    ...(st ? [mk(st.fehl, 'Fehlstunden', 'dieses Halbjahr', st.fehl === 0 ? 'myth' : st.fehl <= 5 ? 'rare' : st.fehl <= 15 ? 'unc' : 'common', st.fehl === 0 ? 'Perfekt' : null, 'Anwesenheit'),
     mk(st.unent, 'Unentschuldigt', st.unent === 0 ? 'Weiße Weste' : 'bitte nachreichen', st.unent === 0 ? 'legend' : 'common', null, 'Fehlzeiten'),
-    mk(st.versp, 'Verspätungen', 'dieses Halbjahr', st.versp === 0 ? 'legend' : st.versp <= 2 ? 'unc' : 'common', null, 'Pünktlichkeit'),
+    mk(st.versp, 'Verspätungen', 'dieses Halbjahr', st.versp === 0 ? 'legend' : st.versp <= 2 ? 'unc' : 'common', null, 'Pünktlichkeit')] : []),
     mk(ent, 'Freistunden', 'durch Entfall, diese Woche', ent >= 2 ? 'legend' : ent ? 'rare' : 'common', null, 'Entfall'),
     mk(eva, 'EVA-Stunden', 'diese Woche', eva ? 'myth' : 'common', null, 'EVA'),
     mk(q + '%', 'Quest-Quote', `${hD} von ${hT} erledigt`, q === 100 ? 'legend' : q >= 70 ? 'rare' : q >= 40 ? 'unc' : 'common', null, 'Hausaufgaben'),
   ];
 }
 async function openStats() {
-  const srv = await Source.fetch(), cards = statCards(srv);
+  const srv = SRV, cards = statCards(srv);
   const r = await Pack.open({ kind: 'stats', p1: '#22d3ee', p2: '#0b3d52', label: 'Stats', name: 'Deine Zahlen', packSub: `${cards.length} Karten`, title: 'Stats-Pack', sub: 'Fehlstunden, Entfall, Quests', cards, xp: 15 });
   if (!r) return;
-  S.statsCards = cards; S.statsKey = JSON.stringify(srv.stats); S.statsPending = false;
-  if (srv.stats.fehl === 0) badge('perfect');
+  S.statsCards = cards; S.statsKey = JSON.stringify((srv && srv.stats) || null); S.statsPending = false;
+  if (srv && srv.stats && srv.stats.fehl === 0) badge('perfect');
   save(); render(); gainXP(15, r.origin);
 }
 
@@ -670,24 +698,50 @@ async function notify(title, body) {
   } catch (e) {}
 }
 
-let syncing = false;
+let syncing = false, lastSync = 0;
+function mergeRemote(srv) {
+  if (!real()) return;
+  for (const e of srv.exams || []) {
+    const id = `sm:${e.date}:${e.n}`;
+    if (!S.exams.some(x => x.id === id)) S.exams.push({ id, k: null, n: e.n, t: e.time ? `Klausur · ${e.time}` : 'Klausur', date: e.date });
+  }
+  for (const h of srv.homework || []) {
+    const id = `sm:${h.due}:${h.n}:${h.t}`;
+    if (!S.hw.some(x => x.id === id)) S.hw.push({ id, k: null, n: h.n, t: h.t, due: h.due, done: false });
+  }
+}
 async function sync() {
   if (syncing) return; syncing = true;
   try {
-    ensureWeek();
-    const srv = await Source.fetch();
+    const { W } = ensureWeek();
+    let srv;
+    try { srv = await Source.fetch(W); }
+    catch (e) {
+      if (e.auth) { S.api.token = null; save(); render(); toast('Bitte neu anmelden', 'Deine Schulmanager-Sitzung ist abgelaufen.', true); }
+      return;
+    }
+    if (!srv) return;
+    lastSync = Date.now();
+    srv._wk = W.key; SRV = srv;
+    if (real()) LS.set('sp.real', srv);
     const items = [];
     for (const d of S.opened) {
       const now = resolve(srv, d), old = S.seen[d] || [];
-      now.forEach((L, i) => { const o = old[i]; if (!o || o.type !== L.type || o.t !== L.t || o.r !== L.r) items.push({ d, from: o ? o.type : 'normal', L }); });
+      const hs = new Set([...now.map(x => x.h), ...old.map(x => x.h)]);
+      for (const h of hs) {
+        const L = now.find(x => x.h === h), o = old.find(x => x.h === h);
+        if (!L && o && o.type !== 'entfall') items.push({ d, from: o.type, L: { ...o, type: 'entfall' } });
+        else if (L && (!o || o.type !== L.type || o.t !== L.t || o.r !== L.r || o.k !== L.k)) items.push({ d, from: o ? o.type : 'normal', L });
+      }
     }
-    const id = x => `${x.d}-${x.L.h}-${x.L.type}-${x.L.t}-${x.L.r}`;
+    const id = x => `${x.d}-${x.L.h}-${x.L.type}-${x.L.k}-${x.L.t}-${x.L.r}`;
     const prev = new Set(((S.upd && S.upd.items) || []).map(id));
     const fresh = items.filter(x => !prev.has(id(x)));
     S.upd = items.length ? { items } : null;
     if (fresh.length) notify('Neues Pack wartet', 'Irgendwas hat sich geändert. Reiß das Pack auf, um zu sehen was.');
 
-    const sk = JSON.stringify(srv.stats);
+    mergeRemote(srv);
+    const sk = JSON.stringify(srv.stats || null);
     if (S.statsKey !== sk && !S.statsPending) {
       S.statsPending = true;
       if (S.statsKey) notify('Neues Stats-Pack', 'Deine Zahlen haben sich bewegt. Öffne das Pack.');
@@ -711,10 +765,10 @@ function simulate(kind) {
 
 /* ================= render ================= */
 function rowHTML(L, i) {
-  const s = SUB[L.k], rar = rarOf(L.type), c = lessonCard(L);
+  const rar = rarOf(L.type), c = lessonCard(L), s = { n: nameOf(L.k, L.n), c: colorOf(L.k) };
   const meta = L.type === 'eva' ? `EVA · ${L.note || 'eigenverantwortlich'}` : L.type === 'entfall' ? 'Entfällt · frei' : c.l1;
   const tag = L.type === 'normal' ? L.r : c.tag;
-  const inner = `<div class="h"><b>${L.h}</b><small>${T0[L.h - 1]}</small></div><div><div class="s"><i></i><span>${esc(s.n)}</span></div><div class="m">${esc(meta)}</div></div><span class="tag">${esc(tag)}</span>`;
+  const inner = `<div class="h"><b>${L.h}</b><small>${esc(L.ts || T0[L.h - 1] || '')}</small></div><div><div class="s"><i></i><span>${esc(s.n)}</span></div><div class="m">${esc(meta)}</div></div><span class="tag">${esc(tag)}</span>`;
   return rar === 'myth' ? `<div class="row myth" style="--c:${s.c};--i:${i}"><div class="in">${inner}</div></div>` : `<div class="row ${rar}" style="--c:${s.c};--i:${i}">${inner}</div>`;
 }
 
@@ -739,11 +793,13 @@ function renderWeek() {
   }).join('')}</div>`;
   if (S.sel != null) {
     const L = S.seen[S.sel], spec = L.filter(x => x.type !== 'normal').length;
-    h += `<div class="dayhd"><h3>${DAYS[S.sel]}</h3><span class="kick">${L.length} Stunden${spec ? ` · ${spec} besondere` : ''}</span></div><div class="rows">${L.map(rowHTML).join('')}</div>`;
+    if (!L.length) h += `<div class="sealedNote" style="margin-top:18px"><b>Schulfrei</b>${DAYS[S.sel]} hat keinen Unterricht.</div>`;
+    else h += `<div class="dayhd"><h3>${DAYS[S.sel]}</h3><span class="kick">${L.length} Stunden${spec ? ` · ${spec} besondere` : ''}</span></div><div class="rows">${L.map(rowHTML).join('')}</div>`;
   } else {
     h += `<div class="sealedNote" style="margin-top:18px"><b>Noch alles versiegelt</b>Öffne dein erstes Pack, um den Stundenplan zu sehen.</div>`;
   }
-  h += `<p class="kick" style="text-align:center;margin-top:22px;font-weight:500">Beispieldaten</p>`;
+  const stand = real() ? `Schulmanager${SRV && SRV.fetched ? ` · Stand ${esc(SRV.fetched.slice(11, 16))}` : ''}` : 'Beispieldaten';
+  h += `<p class="kick" style="text-align:center;margin-top:22px;font-weight:500">${stand}</p>`;
   v.innerHTML = h;
 }
 
@@ -756,17 +812,17 @@ function dueLabel(s) {
 }
 const hwXP = h => { const n = Math.round((parseYmd(h.due) - today()) / 864e5); return n < 0 ? 20 : n >= 2 ? 70 : 50; };
 function qHTML(h) {
-  const s = SUB[h.k], [dl, dc] = dueLabel(h.due);
-  return `<div class="q${h.done ? ' done' : ''}" data-q="${h.id}"><button class="ck" aria-label="${h.done ? 'Als offen markieren' : 'Erledigt'}"><svg><use href="#i-quest"/></svg></button>
+  const s = { n: nameOf(h.k, h.n), c: colorOf(h.k || h.n) }, [dl, dc] = dueLabel(h.due);
+  return `<div class="q${h.done ? ' done' : ''}" data-q="${esc(h.id)}"><button class="ck" aria-label="${h.done ? 'Als offen markieren' : 'Erledigt'}"><svg><use href="#i-quest"/></svg></button>
     <div><div class="t">${esc(h.t)}</div><div class="sub"><span class="chip" style="--c:${s.c}">${esc(s.n)}</span>${h.done ? '<span>erledigt</span>' : `<span class="due ${dc}">${dl}</span>`}</div></div>
     <span class="xp">${h.done ? `+${h.xp || 0}` : `+${hwXP(h)}`} XP</span></div>`;
 }
 function examHTML(x) {
-  const n = daysTo(x.date), s = SUB[x.k];
+  const n = daysTo(x.date), s = { n: nameOf(x.k, x.n), c: colorOf(x.k || x.n) };
   const cls = n < 0 ? 'past' : n <= 3 ? 'hot' : n <= 7 ? 'warn' : '';
   const cd = n < 0 ? 'vorbei' : n === 0 ? 'Heute' : n === 1 ? '1<small>Tag</small>' : `${n}<small>Tage</small>`;
   const meter = Math.max(4, Math.min(100, (1 - n / 21) * 100));
-  return `<div class="ex ${cls}" style="--c:${s.c}"><button class="del" data-delex="${x.id}" aria-label="Klausur löschen"><svg><use href="#i-x"/></svg></button>
+  return `<div class="ex ${cls}" style="--c:${s.c}"><button class="del" data-delex="${esc(x.id)}" aria-label="Klausur löschen"><svg><use href="#i-x"/></svg></button>
     <div class="cd">${cd}</div><div class="et">${esc(s.n)}</div><div class="ed">${esc(x.t)} · ${dm(parseYmd(x.date))}</div>
     <div class="meter"><i style="width:${meter}%"></i></div></div>`;
 }
@@ -796,7 +852,7 @@ function checkExams() {
     const key = `${x.id}-${step}`;
     if (S.examNote[key]) continue;
     S.examNote[key] = 1;
-    const s = SUB[x.k].n;
+    const s = nameOf(x.k, x.n);
     notify(n === 0 ? `${s}: heute ist Klausur` : `${s}-Klausur in ${n === 1 ? '1 Tag' : n + ' Tagen'}`, n <= 3 ? 'Jetzt wird’s ernst. Viel Erfolg beim Lernen.' : `${x.t} am ${dm(parseYmd(x.date))}`);
   }
   save(); renderHud();
@@ -943,7 +999,13 @@ function settings() {
       <button class="it" id="sMute"><span>Sound<small>Effekte beim Öffnen</small></span><i class="sw${S.mute ? '' : ' on'}"></i></button>
       <button class="it" id="sCalm"><span>Ruhiger Modus<small>weniger Bewegung, kurze Animationen</small></span><i class="sw${S.calm ? ' on' : ''}"></i></button>
     </div>
-    <div class="lbl">Demo: so fühlt sich eine Änderung an</div>
+    <div class="lbl">Schulmanager</div>
+    <div class="grp">${real()
+      ? `<div class="it"><span>Angemeldet<small>${esc(S.api.email)}</small></span></div>
+         <button class="it" id="sSync">Jetzt aktualisieren<small>${SRV && SRV.fetched ? `Stand ${esc(SRV.fetched.slice(11, 16))} · Server fragt höchstens alle 10 Min.` : 'noch keine Daten'}</small></button>
+         <button class="it" id="sOut" style="color:var(--red)">Abmelden</button>`
+      : `<button class="it" id="sLogin">Mit Schulmanager anmelden<small>${S.api && S.api.email ? 'Sitzung abgelaufen, bitte neu anmelden' : 'echter Stundenplan statt Beispieldaten'}</small></button>`}</div>
+    ${real() ? '' : `<div class="lbl">Demo: so fühlt sich eine Änderung an</div>
     <div class="grp">
       <button class="it" data-sim="entfall">Entfall simulieren<small>kommt als Update-Pack</small></button>
       <button class="it" data-sim="eva">EVA simulieren<small>mythische Karte im Update-Pack</small></button>
@@ -953,7 +1015,7 @@ function settings() {
       <button class="it" id="sWeek">Nächste Woche<small>neuer Wochen-Drop mit 5 Packs</small></button>
       <button class="it" id="sReset" style="color:var(--red)">Alles zurücksetzen</button>
     </div>
-    <p class="note">Alle Stunden, Lehrer und Zahlen sind Beispieldaten. Für echte Daten braucht die App einen kleinen Server, der deinen Schulmanager-Stundenplan abruft.</p>`);
+    <p class="note">Ohne Anmeldung sind alle Stunden, Lehrer und Zahlen Beispieldaten.</p>`}`);
   const sh = $('#sheet');
   sh.querySelectorAll('[data-sim]').forEach(b => b.onclick = () => simulate(b.dataset.sim));
   const inB = $('#sInstall');
@@ -968,9 +1030,55 @@ function settings() {
     $('#sNotif .sw').classList.toggle('on', S.notif);
     if (S.notif) notify('Benachrichtigungen an', 'Du erfährst nur, dass ein Pack wartet. Nicht, was drin ist.');
   };
+  const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+  on('#sLogin', loginSheet);
+  on('#sSync', async () => { closeSheet(); toast('Aktualisiere …', 'Kann bis zu 30 Sekunden dauern.'); await sync(); });
+  on('#sOut', logout);
+  if (!$('#sWheel')) return;
   $('#sWheel').onclick = () => { S.wheelDay = null; save(); closeSheet(); go('quests'); };
   $('#sWeek').onclick = () => { S.shift++; save(); closeSheet(); go('woche'); toast('Neue Woche', 'Dein Wochen-Drop ist da.'); sfx.rare(); };
   $('#sReset').onclick = () => { try { localStorage.removeItem('sp.state'); localStorage.removeItem('sp.server'); } catch (e) {} location.reload(); };
+}
+
+function loginSheet() {
+  const a = S.api || {};
+  openSheet(`<h2>Mit Schulmanager anmelden</h2>
+    <form id="lf">
+      <div class="fld"><label for="lu">Server-Adresse</label><input id="lu" type="url" required value="${esc(a.url || 'http://localhost:8787')}" autocomplete="off"></div>
+      <div class="fld"><label for="le">E-Mail oder Benutzername</label><input id="le" required autocomplete="username" value="${esc(a.email || '')}"></div>
+      <div class="fld"><label for="lp">Passwort</label><input id="lp" type="password" required autocomplete="current-password"></div>
+      <button class="btn wide" id="lgo" type="submit">Anmelden</button>
+      <p class="note" id="lmsg">Das Passwort geht nur an diesen Server und von dort an Schulmanager. Gespeichert wird es nirgends.</p>
+    </form>`);
+  setTimeout(() => { const f = a.email ? $('#lp') : $('#le'); if (f) f.focus(); }, 300);
+  $('#lf').onsubmit = async e => {
+    e.preventDefault();
+    const url = $('#lu').value.trim().replace(/\/+$/, ''), email = $('#le').value.trim(), password = $('#lp').value;
+    const b = $('#lgo'), m = $('#lmsg');
+    b.disabled = true; b.textContent = 'Melde an … (bis zu 30 s)'; m.style.color = '';
+    try {
+      const r = await fetch(url + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : `Fehler ${r.status}`);
+      S.api = { url, token: j.token, email: j.email || email };
+      S.hw = S.hw.filter(h => typeof h.id !== 'number' || h.id > 5);
+      S.exams = S.exams.filter(x => typeof x.id !== 'number' || x.id > 3);
+      S.wk = null; S.shift = 0; S.statsKey = null; S.statsCards = null; S.statsPending = false; SRV = null;
+      save(); closeSheet(); sfx.rare();
+      toast('Angemeldet', 'Hole deinen Stundenplan …');
+      go('woche'); await sync();
+    } catch (err) {
+      m.textContent = err.message === 'Failed to fetch' || err.name === 'TypeError' ? 'Server nicht erreichbar. Läuft er, und stimmt die Adresse?' : err.message;
+      m.style.color = 'var(--red)'; b.disabled = false; b.textContent = 'Anmelden';
+    }
+  };
+}
+async function logout() {
+  const a = S.api; closeSheet();
+  try { if (a && a.token) await fetch(a.url + '/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + a.token } }); } catch (e) {}
+  S.api = null; S.wk = null; S.statsKey = null; S.statsCards = null; S.statsPending = false; SRV = null;
+  try { localStorage.removeItem('sp.real'); } catch (e) {}
+  save(); toast('Abgemeldet', 'Zurück bei den Beispieldaten.'); go('woche'); sync();
 }
 
 function addQuest() {
@@ -993,7 +1101,7 @@ function addQuest() {
 }
 
 function toggleQuest(id, el) {
-  const h = S.hw.find(x => x.id === id); if (!h) return;
+  const h = S.hw.find(x => String(x.id) === String(id)); if (!h) return;
   const ck = el.querySelector('.ck').getBoundingClientRect(), from = { x: ck.left + ck.width / 2, y: ck.top + ck.height / 2 };
   if (!h.done) {
     h.done = true; h.xp = hwXP(h); h.doneAt = ymd(today());
@@ -1027,9 +1135,9 @@ $('#v-quests').addEventListener('click', e => {
   if (e.target.closest('#openWheel')) return openWheel();
   if (e.target.closest('#addEx')) return addExam();
   const dx = e.target.closest('[data-delex]');
-  if (dx) { S.exams = S.exams.filter(x => x.id !== +dx.dataset.delex); save(); renderQuests(); renderHud(); return; }
+  if (dx) { S.exams = S.exams.filter(x => String(x.id) !== dx.dataset.delex); save(); renderQuests(); renderHud(); return; }
   const ck = e.target.closest('.ck'); if (!ck) return;
-  const q = ck.closest('[data-q]'); toggleQuest(+q.dataset.q, q);
+  const q = ck.closest('[data-q]'); toggleQuest(q.dataset.q, q);
 });
 $('#v-stats').addEventListener('click', e => { if (e.target.closest('#openStats')) openStats(); });
 addEventListener('hashchange', () => go(location.hash.slice(1)));
@@ -1043,5 +1151,5 @@ if ('serviceWorker' in navigator) {
 /* ================= boot ================= */
 go(location.hash.slice(1) || S.tab || 'woche');
 sync();
-setInterval(sync, 30000);
+setInterval(() => { if (!real() || Date.now() - lastSync > 5 * 60e3) sync(); }, 30000);
 }
