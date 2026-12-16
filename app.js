@@ -107,6 +107,16 @@ const Source = {
     return r.json();
   },
 };
+/* Lücken zwischen erster und letzter Stunde = Freistunden */
+function gaps(L) {
+  const hs = L.map(x => x.h).filter(Number.isFinite);
+  if (!hs.length) return [];
+  const set = new Set(hs), out = [];
+  for (let h = Math.min(...hs) + 1; h < Math.max(...hs); h++) if (!set.has(h)) out.push(h);
+  return out;
+}
+const hourTime = h => (SRV && SRV.hours && SRV.hours[h]) || [T0[h - 1] || '', T1[h - 1] || ''];
+const freeCount = L => gaps(L).length + L.filter(x => x.type === 'entfall').length;
 function resolve(srv, d) {
   return ((srv && srv.days && srv.days[d]) || []).map(x => ({ ...x, d, k: x.k || '?', n: nameOf(x.k, x.n) }));
 }
@@ -667,14 +677,14 @@ async function openUpdate() {
 
 function statCards(srv) {
   const st = srv && srv.stats, all = Object.values(S.seen).flat();
-  const ent = all.filter(x => x.type === 'entfall').length, eva = all.filter(x => x.type === 'eva').length;
+  const ent = Object.values(S.seen).reduce((a, L) => a + freeCount(L), 0), eva = all.filter(x => x.type === 'eva').length;
   const hT = S.hw.length, hD = S.hw.filter(h => h.done).length, q = hT ? Math.round(hD / hT * 100) : 0;
   const mk = (big, tt, l1, rar, tag, top) => ({ stat: true, big: String(big), tt, l1, rar, tag: tag || RAR[rar], top });
   return [
     ...(st ? [mk(st.fehl, 'Fehlstunden', 'dieses Halbjahr', st.fehl === 0 ? 'myth' : st.fehl <= 5 ? 'rare' : st.fehl <= 15 ? 'unc' : 'common', st.fehl === 0 ? 'Perfekt' : null, 'Anwesenheit'),
     mk(st.unent, 'Unentschuldigt', st.unent === 0 ? 'Weiße Weste' : 'bitte nachreichen', st.unent === 0 ? 'legend' : 'common', null, 'Fehlzeiten'),
     mk(st.versp, 'Verspätungen', 'dieses Halbjahr', st.versp === 0 ? 'legend' : st.versp <= 2 ? 'unc' : 'common', null, 'Pünktlichkeit')] : []),
-    mk(ent, 'Freistunden', 'durch Entfall, diese Woche', ent >= 2 ? 'legend' : ent ? 'rare' : 'common', null, 'Entfall'),
+    mk(ent, 'Freistunden', 'Lücken + Entfall, diese Woche', ent >= 2 ? 'legend' : ent ? 'rare' : 'common', null, 'Entfall'),
     mk(eva, 'EVA-Stunden', 'diese Woche', eva ? 'myth' : 'common', null, 'EVA'),
     mk(q + '%', 'Quest-Quote', `${hD} von ${hT} erledigt`, q === 100 ? 'legend' : q >= 70 ? 'rare' : q >= 40 ? 'unc' : 'common', null, 'Hausaufgaben'),
   ];
@@ -708,8 +718,10 @@ function mergeRemote(srv) {
     if (!S.exams.some(x => x.id === id)) S.exams.push({ id, k: null, n: e.n, t: e.time ? `Klausur · ${e.time}` : 'Klausur', date: e.date });
   }
   for (const h of srv.homework || []) {
-    const id = `sm:${h.due}:${h.n}:${h.t}`;
-    if (!S.hw.some(x => x.id === id)) S.hw.push({ id, k: null, n: h.n, t: h.t, due: h.due, done: false });
+    const id = h.id != null ? `sm:hw:${h.id}` : `sm:${h.given || h.due}:${h.n}:${h.t}`;
+    const old = S.hw.find(x => x.id === id);
+    if (old) { old.t = h.t; old.n = h.n; old.due = h.due; }
+    else S.hw.push({ id, k: null, n: h.n, t: h.t, due: h.due, done: false });
   }
 }
 async function sync() {
@@ -768,10 +780,30 @@ function simulate(kind) {
 /* ================= render ================= */
 function rowHTML(L, i) {
   const rar = rarOf(L.type), c = lessonCard(L), s = { n: nameOf(L.k, L.n), c: colorOf(L.k) };
-  const meta = L.type === 'eva' ? `EVA · ${L.note || 'eigenverantwortlich'}` : L.type === 'entfall' ? 'Entfällt · frei' : c.l1;
+  const evaNote = L.note && !/^eva$/i.test(L.note.trim()) ? L.note : '';
+  const meta = L.type === 'eva' ? ['EVA', L.t, evaNote].filter(Boolean).join(' · ') : L.type === 'entfall' ? 'Entfällt · frei' : c.l1;
   const tag = L.type === 'normal' ? L.r : c.tag;
-  const inner = `<div class="h"><b>${L.h}</b><small>${esc(L.ts || T0[L.h - 1] || '')}</small></div><div><div class="s"><i></i><span>${esc(s.n)}</span></div><div class="m">${esc(meta)}</div></div><span class="tag">${esc(tag)}</span>`;
+  const hw = hwFor(L);
+  const inner = `<div class="h"><b>${L.h}</b><small>${esc(L.ts || T0[L.h - 1] || '')}</small></div><div class="mid"><div class="s"><i></i><span>${esc(s.n)}</span>${hw.length ? `<em class="ha" title="Hausaufgabe fällig">HA</em>` : ''}</div><div class="m">${esc(meta)}</div></div>${tag ? `<span class="tag">${esc(tag)}</span>` : '<span></span>'}`;
   return rar === 'myth' ? `<div class="row myth" style="--c:${s.c};--i:${i}"><div class="in">${inner}</div></div>` : `<div class="row ${rar}" style="--c:${s.c};--i:${i}">${inner}</div>`;
+}
+
+function freeRowHTML(h, i) {
+  return `<div class="row free" style="--i:${i}"><div class="h"><b>${h}</b><small>${esc(hourTime(h)[0])}</small></div><div class="mid"><div class="s"><span>Freistunde</span></div><div class="m">keine Stunde im Plan</div></div><span class="tag">Frei</span></div>`;
+}
+function dayRows(L) {
+  const items = [...L.map(x => ({ h: x.h, L: x })), ...gaps(L).map(h => ({ h }))].sort((a, b) => a.h - b.h);
+  return items.map((x, i) => x.L ? rowHTML(x.L, i) : freeRowHTML(x.h, i)).join('');
+}
+/* Hausaufgaben, die an diesem Tag in diesem Fach fällig sind */
+function dayDate(d) { return ymd(addDays(curWeek().ws, d)); }
+const sameSubj = (h, L) => { const a = String(nameOf(h.k, h.n)).toLowerCase(), b = String(nameOf(L.k, L.n)).toLowerCase(); return a === b || (L.k && String(h.n || '').toLowerCase() === String(L.k).toLowerCase()); };
+function hwFor(L) { if (L.d == null) return []; const ds = dayDate(L.d); return S.hw.filter(h => h.due === ds && sameSubj(h, L)); }
+function hwDayHTML(d) {
+  const ds = dayDate(d), list = S.hw.filter(h => h.due === ds);
+  if (!list.length) return '';
+  return `<div class="dayhd"><h3>Hausaufgaben</h3><span class="kick">fällig ${DAYS[d]}</span></div>
+    <div class="qs hwday">${list.map(h => `<button class="hwi${h.done ? ' done' : ''}" data-hw="${esc(h.id)}"><span class="ck"><svg><use href="#i-quest"/></svg></span><span><b style="--c:${colorOf(h.k || h.n)}">${esc(nameOf(h.k, h.n))}</b><span>${esc(h.t)}</span></span></button>`).join('')}</div>`;
 }
 
 function renderWeek() {
@@ -790,13 +822,14 @@ function renderWeek() {
   h += `<div class="shelf">${[0, 1, 2, 3, 4].map(d => {
     const op = S.opened.includes(d), dt = addDays(W.ws, d);
     const cls = ['mini', op ? 'open' : 'sealed', d === ti ? 'today' : '', op && S.sel === d ? 'sel' : ''].join(' ');
-    const dots = op ? `<span class="dots">${S.seen[d].map(L => `<i class="${rarOf(L.type)}"></i>`).join('')}</span>` : '';
+    const dots = op ? `<span class="dots">${[...S.seen[d].map(L => ({ h: L.h, c: rarOf(L.type) })), ...gaps(S.seen[d]).map(h => ({ h, c: 'free' }))].sort((a, b) => a.h - b.h).map(x => `<i class="${x.c}"></i>`).join('')}</span>` : '';
     return `<button class="${cls}" data-day="${d}" style="--i:${d};--p1:${PACKC[d][0]};--p2:${PACKC[d][1]}" aria-label="${DAYS[d]}${op ? '' : ', versiegelt'}"><span class="d">${DS[d]}</span><span class="n">${dm(dt)}</span>${dots}</button>`;
   }).join('')}</div>`;
   if (S.sel != null) {
-    const L = S.seen[S.sel], spec = L.filter(x => x.type !== 'normal').length;
+    const L = S.seen[S.sel].map(x => ({ ...x, d: S.sel })), spec = L.filter(x => x.type !== 'normal').length, fr = freeCount(L);
     if (!L.length) h += `<div class="sealedNote" style="margin-top:18px"><b>Schulfrei</b>${DAYS[S.sel]} hat keinen Unterricht.</div>`;
-    else h += `<div class="dayhd"><h3>${DAYS[S.sel]}</h3><span class="kick">${L.length} Stunden${spec ? ` · ${spec} besondere` : ''}</span></div><div class="rows">${L.map(rowHTML).join('')}</div>`;
+    else h += `<div class="dayhd"><h3>${DAYS[S.sel]}</h3><span class="kick">${L.length} Stunden${spec ? ` · ${spec} besondere` : ''}${fr ? ` · ${fr} frei` : ''}</span></div><div class="rows">${dayRows(L)}</div>`;
+    h += hwDayHTML(S.sel);
   } else {
     h += `<div class="sealedNote" style="margin-top:18px"><b>Noch alles versiegelt</b>Öffne dein erstes Pack, um den Stundenplan zu sehen.</div>`;
   }
@@ -923,6 +956,7 @@ function renderQuests() {
     <div class="h2">Klausuren <small>Countdown</small></div>
     <div class="exams">${S.exams.slice().sort((a, b) => a.date.localeCompare(b.date)).map(examHTML).join('')}<button class="exadd" id="addEx">+ Klausur</button></div>
     <div class="h2">Offen <small>${S.dbl ? 'nächste Quest doppelt XP' : 'früh erledigt = mehr XP'}</small></div>
+    ${real() && SRV && SRV.hwRaw === 0 ? '<p class="note" style="margin:-4px 2px 10px">Schulmanager hat gerade keine Hausaufgaben für dich eingetragen.</p>' : ''}
     <div class="qs">${open.length ? open.map(qHTML).join('') : '<div class="empty">Alles erledigt. Keine offenen Quests.</div>'}</div>
     ${done.length ? `<div class="h2">Erledigt</div><div class="qs">${done.map(qHTML).join('')}</div>` : ''}
     <button class="fab" id="addQ" aria-label="Quest hinzufügen"><svg><use href="#i-plus"/></svg></button>`;
@@ -1127,6 +1161,8 @@ $('#v-woche').addEventListener('click', e => {
   sfx.unlock();
   if (e.target.closest('#openUpd')) return openUpdate();
   if (e.target.closest('#openNext')) { const s = [0, 1, 2, 3, 4].find(d => !S.opened.includes(d)); if (s != null) openDay(s, true); return; }
+  const hw = e.target.closest('[data-hw]');
+  if (hw) { toggleQuest(hw.dataset.hw, hw); setTimeout(renderWeek, 950); return; }
   const b = e.target.closest('[data-day]'); if (!b) return;
   const d = +b.dataset.day;
   if (!S.opened.includes(d)) openDay(d, false);

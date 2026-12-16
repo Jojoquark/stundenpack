@@ -329,6 +329,7 @@ def lesson(x):
     if not k:
         k, n = _subj(o)
     t, r = _teachers(a) if a else _teachers(o), _room(a) if a else _room(o)
+    t, r = t or _teachers(o), r or _room(o)  # EVA & Co. haben oft keinen eigenen Lehrer
     comment = " ".join(str(c) for c in (x.get("comment"), a.get("comment")) if c).strip()
     kind = str(x.get("type") or "")
     L = {"k": (k or "?")[:8], "n": n or k or "Stunde", "t": t, "r": r, "type": "normal"}
@@ -375,7 +376,7 @@ def build_week(start, lessons, hours):
         old = days[wd].get(h)
         if not old or RANK[L["type"]] > RANK[old["type"]]:
             days[wd][h] = L
-    return [[day[h] for h in sorted(day)] for day in days]
+    return [[day[h] for h in sorted(day)] for day in days], {str(k): list(v) for k, v in times.items()}
 
 
 def _date(v):
@@ -400,18 +401,44 @@ def build_exams(raw):
     return out
 
 
-def build_homework(raw):
-    today = dt.date.today().isoformat()
+def _school_day_after(d):
+    d += dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d += dt.timedelta(days=1)
+    return d
+
+
+def build_homework(raw, start, days):
+    """Schulmanager liefert bei Hausaufgaben das Datum der Stunde, in der sie aufgegeben wurden.
+    Fällig ist sie in der nächsten Stunde desselben Fachs (in der geladenen Woche),
+    sonst schätzen wir den nächsten Schultag."""
+    d0 = dt.date.fromisoformat(start)
+    floor = min(dt.date.today(), d0) - dt.timedelta(days=14)
     out = []
     for h in raw or []:
-        date = _date(h.get("date"))
-        if not date or date < today:
+        if not isinstance(h, dict):
+            continue
+        given = _date(h.get("date"))
+        if not given:
+            continue
+        g = dt.date.fromisoformat(given)
+        if g < floor:
             continue
         subj = h.get("subject")
-        subj = (subj.get("name") or subj.get("abbreviation")) if isinstance(subj, dict) else subj
-        text = " ".join(str(h.get("homework") or "").split())
-        if text:
-            out.append({"due": date, "n": str(subj or "Fach")[:40], "t": text[:200]})
+        names = {subj.get("name"), subj.get("abbreviation")} if isinstance(subj, dict) else {subj}
+        names.discard(None)
+        label = (subj.get("name") or subj.get("abbreviation")) if isinstance(subj, dict) else subj
+        text = " ".join(str(h.get("homework") or h.get("text") or "").split())
+        if not text:
+            continue
+        due = None
+        for i, day in enumerate(days):
+            dd = d0 + dt.timedelta(days=i)
+            if dd > g and any(L["n"] in names or L["k"] in names for L in day):
+                due = dd
+                break
+        due = due or _school_day_after(g)
+        out.append({"id": h.get("id"), "given": given, "due": due.isoformat(), "n": str(label or "Fach")[:40], "t": text[:300]})
     return out
 
 
@@ -424,7 +451,7 @@ def fetch_week(s, start):
         {"moduleName": "schedules", "endpointName": "get-class-hours"},
         {"moduleName": "exams", "endpointName": "get-exams",
          "parameters": {"student": s["student"], "start": today.isoformat(), "end": (today + dt.timedelta(days=60)).isoformat()}},
-        {"moduleName": "classbook", "endpointName": "get-homework", "parameters": {"student": s["student"]}},
+        {"moduleName": "classbook", "endpointName": "get-homework", "parameters": {"student": {"id": s["student"]["id"]}}},
     ]
     try:
         res = call(s, reqs)
@@ -439,8 +466,11 @@ def fetch_week(s, start):
     res += [None] * (4 - len(res))
     if res[0] is None:
         raise HTTPException(502, "Stundenplan nicht geladen")
-    return {"wk": start, "days": build_week(start, res[0], res[1]), "exams": build_exams(res[2]),
-            "homework": build_homework(res[3]), "stats": None,
+    days, hours = build_week(start, res[0], res[1])
+    hw_raw = res[3] if isinstance(res[3], list) else []
+    print(f"Hausaufgaben: {len(hw_raw)} von Schulmanager" + (" (Abruf fehlgeschlagen)" if res[3] is None else ""))
+    return {"wk": start, "days": days, "hours": hours, "exams": build_exams(res[2]),
+            "homework": build_homework(hw_raw, start, days), "hwRaw": len(hw_raw), "stats": None,
             "fetched": dt.datetime.now().isoformat(timespec="seconds")}
 
 
