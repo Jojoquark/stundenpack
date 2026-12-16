@@ -134,6 +134,8 @@ def capture(d):
 
 
 # ---------------------------------------------------------------- schulmanager ohne browser
+# Schulmanager verlangt eine bundleVersion, prüft ihren Wert laut anderen Open-Source-Clients aber nicht.
+BV_DEFAULT = os.environ.get("SM_BUNDLE_VERSION", "3505280ee7")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 
@@ -186,12 +188,7 @@ def api_login_direct(email, password):
     if not res.get("jwt") or not (student or {}).get("id"):
         print("Direkter Login: keine Sitzung in der Antwort", sorted(res))
         return None
-    try:
-        bv = discover_bv()
-    except Exception as e:
-        print("bundleVersion nicht gefunden:", e)
-        return None
-    return {"jwt": res["jwt"], "bv": bv, "student": student, "email": email}
+    return {"jwt": res["jwt"], "bv": BV_DEFAULT, "student": student, "email": email}
 
 
 def _get(url):
@@ -431,8 +428,13 @@ def fetch_week(s, start):
     ]
     try:
         res = call(s, reqs)
-    except RuntimeError:
-        s["bv"] = discover_bv()  # Seite wurde aktualisiert: neue bundleVersion
+    except RuntimeError as e:
+        print("Abruf fehlgeschlagen:", e, "- suche neue bundleVersion")
+        try:
+            s["bv"] = discover_bv()  # Seite wurde aktualisiert: neue bundleVersion
+        except Exception as e2:
+            print("bundleVersion nicht gefunden:", e2)
+            raise e
         res = call(s, reqs)
     res += [None] * (4 - len(res))
     if res[0] is None:
