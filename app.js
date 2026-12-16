@@ -1059,7 +1059,7 @@ function loginSheet() {
     const b = $('#lgo'), m = $('#lmsg');
     b.disabled = true; b.textContent = 'Melde an … (bis zu 1 Min.)'; m.style.color = '';
     try {
-      const r = await fetch(url + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+      const r = await fetch(url + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }), signal: AbortSignal.timeout(120000) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : `Fehler ${r.status}`);
       S.api = { url, token: j.token, email: j.email || email };
@@ -1070,7 +1070,7 @@ function loginSheet() {
       toast('Angemeldet', 'Hole deinen Stundenplan …');
       go('woche'); await sync();
     } catch (err) {
-      m.textContent = err.message === 'Failed to fetch' || err.name === 'TypeError' ? 'Server nicht erreichbar. Läuft er, und stimmt die Adresse?' : err.message;
+      m.textContent = err.name === 'TimeoutError' ? 'Keine Antwort vom Server nach 2 Minuten. Bitte noch mal versuchen.' : err.message === 'Failed to fetch' || err.name === 'TypeError' ? 'Server nicht erreichbar. Läuft er, und stimmt die Adresse?' : err.message;
       m.style.color = 'var(--red)'; b.disabled = false; b.textContent = 'Anmelden';
     }
   };

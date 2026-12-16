@@ -1,10 +1,9 @@
 """Stundenpack-Server.
 
-Meldet sich mit deinen Schulmanager-Zugangsdaten einmal in einem unsichtbaren
-Chrome an, liest dort den Schulmanager-Schlüssel (JWT) aus und holt danach
-Stundenplan, Klausuren und Hausaufgaben direkt über dieselbe JSON-Schnittstelle
-(/api/calls), die auch die Schulmanager-Webseite nutzt. Chrome läuft nur beim
-Einloggen. Idee nach https://github.com/SchmueI/Schulmanager-API.
+Meldet sich mit deinen Schulmanager-Zugangsdaten über die Login-Schnittstelle
+von Schulmanager an (Notlösung: unsichtbares Chrome) und holt danach Stundenplan,
+Klausuren und Hausaufgaben direkt über dieselbe JSON-Schnittstelle (/api/calls),
+die auch die Schulmanager-Webseite nutzt. Idee nach https://github.com/SchmueI/Schulmanager-API.
 
 Das Passwort wird nie gespeichert. Die App bekommt einen verschlüsselten Token
 mit dem Schulmanager-Schlüssel. Dadurch übersteht die Anmeldung einen Neustart
@@ -160,6 +159,39 @@ def sm_post(s, path, body):
 def call(s, requests):
     r = sm_post(s, "api/calls", {"bundleVersion": s["bv"], "requests": requests})
     return [x.get("data") if x.get("status") == 200 else None for x in (r or {}).get("results", [])]
+
+
+def api_login_direct(email, password):
+    """Login über die Login-Schnittstelle von Schulmanager, ohne Chrome.
+
+    Gibt die Sitzungsdaten zurück, None wenn es so nicht geht (dann Chrome als Notlösung),
+    oder wirft 401 bei falschen Zugangsdaten.
+    """
+    req = urllib.request.Request(BASE + "api/login", method="POST", data=json.dumps({
+        "emailOrUsername": email, "password": password, "mobileApp": False, "institutionId": None}).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            res = json.loads(r.read() or b"null") or {}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise HTTPException(401, "Schulmanager sagt: E-Mail/Benutzername oder Passwort falsch")
+        print("Direkter Login: HTTP", e.code)
+        return None
+    except Exception as e:
+        print("Direkter Login fehlgeschlagen:", e)
+        return None
+    user = res.get("user") or {}
+    student = user.get("associatedStudent") or ((user.get("associatedParents") or [{}])[0] or {}).get("student")
+    if not res.get("jwt") or not (student or {}).get("id"):
+        print("Direkter Login: keine Sitzung in der Antwort", sorted(res))
+        return None
+    try:
+        bv = discover_bv()
+    except Exception as e:
+        print("bundleVersion nicht gefunden:", e)
+        return None
+    return {"jwt": res["jwt"], "bv": bv, "student": student, "email": email}
 
 
 def _get(url):
@@ -435,18 +467,14 @@ def health():
     return {"ok": True}
 
 
-@app.post("/api/login")
-def api_login(b: LoginBody):
-    email = b.email.strip()
-    if not email or not b.password:
-        raise HTTPException(400, "E-Mail und Passwort angeben")
-    profile = profile_of(email)
+def chrome_login(profile, email, password):
+    """Notlösung: Login im unsichtbaren Chrome (braucht viel Speicher)."""
     pdir = os.path.join(DATA, "profiles", profile)
     shutil.rmtree(pdir, ignore_errors=True)  # immer frisch anmelden, damit das Passwort wirklich geprüft wird
     d = make_driver(profile)
     try:
         try:
-            ok, why = password_login(d, email, b.password)
+            ok, why = password_login(d, email, password)
         except Exception:
             raise HTTPException(502, "Schulmanager nicht erreichbar")
         if not ok:
@@ -458,7 +486,16 @@ def api_login(b: LoginBody):
     finally:
         quit_driver(d)
         shutil.rmtree(pdir, ignore_errors=True)
-    data = {"jwt": jwt, "bv": bv, "student": student, "email": email}
+    return {"jwt": jwt, "bv": bv, "student": student, "email": email}
+
+
+@app.post("/api/login")
+def api_login(b: LoginBody):
+    email = b.email.strip()
+    if not email or not b.password:
+        raise HTTPException(400, "E-Mail und Passwort angeben")
+    profile = profile_of(email)
+    data = api_login_direct(email, b.password) or chrome_login(profile, email, b.password)
     with LOCK:
         SESS.pop(profile, None)
     s = session(data)
