@@ -102,6 +102,8 @@ const Source = {
     const r = await fetch(`${S.api.url}/api/week?start=${ymd(W.ws)}`, { headers: { Authorization: 'Bearer ' + S.api.token } });
     if (r.status === 401) { const e = new Error('auth'); e.auth = true; throw e; }
     if (!r.ok) throw new Error('Server ' + r.status);
+    const nt = r.headers.get('X-Token'); // Server hat den Schulmanager-Schlüssel erneuert
+    if (nt && S.api) { S.api.token = nt; save(); }
     return r.json();
   },
 };
@@ -1055,7 +1057,7 @@ function loginSheet() {
     e.preventDefault();
     const url = $('#lu').value.trim().replace(/\/+$/, ''), email = $('#le').value.trim(), password = $('#lp').value;
     const b = $('#lgo'), m = $('#lmsg');
-    b.disabled = true; b.textContent = 'Melde an … (bis zu 30 s)'; m.style.color = '';
+    b.disabled = true; b.textContent = 'Melde an … (bis zu 1 Min.)'; m.style.color = '';
     try {
       const r = await fetch(url + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
       const j = await r.json().catch(() => ({}));

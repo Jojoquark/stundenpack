@@ -1,13 +1,17 @@
 """Stundenpack-Server.
 
-Meldet sich mit deinen Schulmanager-Zugangsdaten in einem unsichtbaren Chrome
-an und holt Stundenplan, Klausuren und Hausaufgaben über dieselbe
-JSON-Schnittstelle (/api/calls), die auch die Schulmanager-Webseite nutzt.
-Idee nach https://github.com/SchmueI/Schulmanager-API.
+Meldet sich mit deinen Schulmanager-Zugangsdaten einmal in einem unsichtbaren
+Chrome an, liest dort den Schulmanager-Schlüssel (JWT) aus und holt danach
+Stundenplan, Klausuren und Hausaufgaben direkt über dieselbe JSON-Schnittstelle
+(/api/calls), die auch die Schulmanager-Webseite nutzt. Chrome läuft nur beim
+Einloggen. Idee nach https://github.com/SchmueI/Schulmanager-API.
 
-Das Passwort wird nie gespeichert. Pro Konto hält ein Browser-Profil die
-Sitzung (Cookies) im Ordner SM_DATA.
+Das Passwort wird nie gespeichert. Die App bekommt einen verschlüsselten Token
+mit dem Schulmanager-Schlüssel. Dadurch übersteht die Anmeldung einen Neustart
+des Servers (z. B. wenn der kostenlose Render-Tarif einschläft), solange
+SM_SECRET gleich bleibt und Schulmanager den Schlüssel noch annimmt.
 """
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -17,8 +21,12 @@ import secrets
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
-from fastapi import FastAPI, Header, HTTPException
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from selenium import webdriver
@@ -30,7 +38,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.abspath(os.environ.get("SM_DATA", os.path.join(HERE, "data")))
 TTL = int(os.environ.get("SM_CACHE_SECONDS", "600"))  # Schulmanager schonen
-IDLE = int(os.environ.get("SM_IDLE_SECONDS", "1200"))
+REFRESH = int(os.environ.get("SM_REFRESH_SECONDS", "1200"))  # Schlüssel frisch halten
+KEEP = int(os.environ.get("SM_KEEP_SECONDS", str(14 * 86400)))  # so lange ohne Abruf frisch halten
 ORIGINS = [o.strip() for o in os.environ.get(
     "ALLOWED_ORIGINS",
     "https://jojoquark.github.io,http://localhost:5173,http://127.0.0.1:5173",
@@ -39,6 +48,8 @@ BASE = "https://login.schulmanager-online.de/"
 LOGIN_URL = BASE + "#/login"
 
 os.makedirs(DATA, exist_ok=True)
+
+
 
 
 # ---------------------------------------------------------------- browser
@@ -92,16 +103,6 @@ def password_login(d, email, password):
     return False, "Keine Antwort nach dem Einloggen"
 
 
-def cookie_login(d):
-    """Bestehende Sitzung aus dem Profil nutzen. Kein Passwort nötig."""
-    d.get(LOGIN_URL)
-    try:
-        WebDriverWait(d, 12).until(EC.presence_of_element_located((By.TAG_NAME, "widgets-container")))
-        return True
-    except Exception:
-        return False
-
-
 def capture(d):
     """bundleVersion und Schüler-Objekt aus den Anfragen der Stundenplan-Seite lesen."""
     d.get_log("performance")
@@ -132,88 +133,140 @@ def capture(d):
     return bv, student
 
 
-CALL_JS = """
-const [bv, requests, done] = arguments;
-fetch('/api/calls', {method: 'POST', headers: {'Content-Type': 'application/json',
-  'Authorization': 'Bearer ' + (localStorage.getItem('jwt') || '')},
-  body: JSON.stringify({bundleVersion: bv, requests})})
- .then(r => r.text().then(t => done({status: r.status, body: t})))
- .catch(e => done({status: 0, body: String(e)}));
-"""
+
+# ---------------------------------------------------------------- schulmanager ohne browser
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 
-def call(d, bv, requests):
-    d.set_script_timeout(30)
-    r = d.execute_async_script(CALL_JS, bv, requests)
-    if r["status"] == 401:
-        raise HTTPException(401, "Sitzung abgelaufen, bitte neu anmelden")
-    if r["status"] != 200:
-        raise RuntimeError(f"api {r['status']}")
-    return [x.get("data") if x.get("status") == 200 else None for x in json.loads(r["body"]).get("results", [])]
+def sm_post(s, path, body):
+    """POST an Schulmanager mit dem Schlüssel der Sitzung. Übernimmt einen erneuerten Schlüssel."""
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST", headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        "Authorization": "Bearer " + s["jwt"], "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            new, text = r.headers.get("x-new-bearer-token"), r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise HTTPException(401, "Sitzung abgelaufen, bitte neu anmelden")
+        raise RuntimeError(f"api {e.code}")
+    except (urllib.error.URLError, TimeoutError):
+        raise HTTPException(502, "Schulmanager nicht erreichbar")
+    if new and new != s["jwt"]:
+        s["jwt"] = new
+    return json.loads(text or b"null")
+
+
+def call(s, requests):
+    r = sm_post(s, "api/calls", {"bundleVersion": s["bv"], "requests": requests})
+    return [x.get("data") if x.get("status") == 200 else None for x in (r or {}).get("results", [])]
+
+
+def _get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def discover_bv():
+    """bundleVersion aus den Skripten der Schulmanager-Seite lesen (falls die Seite aktualisiert wurde)."""
+    html = _get(BASE)
+    queue = [urllib.parse.urljoin(BASE, m) for m in re.findall(r'(?:src|href)=["\']([^"\']+\.js)["\']', html)]
+    seen = set()
+    while queue and len(seen) < 40:
+        url = queue.pop(0)
+        if url in seen or not url.startswith(BASE):
+            continue
+        seen.add(url)
+        try:
+            text = _get(url)
+        except Exception:
+            continue
+        m = re.search(r"bundleVersion\s*:\s*([A-Za-z_$][\w$]*)", text)
+        if m:
+            a = re.search(r"(?:(?:var|let|const)\s+|=>\s*\{|;)\s*" + re.escape(m.group(1))
+                          + r"\s*=\s*[\"']([A-Za-z0-9_-]{6,})[\"']", text)
+            if a:
+                return a.group(1)
+        for i in re.findall(r"\bfrom\s*[\"']([^\"']+\.js)[\"']", text) + \
+                re.findall(r"\bimport\s*\(\s*[\"']([^\"']+\.js)[\"']\s*\)", text):
+            if i.startswith((".", "/")):
+                queue.append(urllib.parse.urljoin(url, i))
+    raise RuntimeError("bundleVersion nicht gefunden")
 
 
 # ---------------------------------------------------------------- sessions
+def _fernet():
+    sec = os.environ.get("SM_SECRET", "").strip()
+    if not sec:
+        path = os.path.join(DATA, "secret.key")
+        try:
+            with open(path) as f:
+                sec = f.read().strip()
+        except FileNotFoundError:
+            sec = secrets.token_urlsafe(32)
+            with open(path, "w") as f:
+                f.write(sec)
+        print("Hinweis: SM_SECRET ist nicht gesetzt. Nach einem Neustart ohne", path, "muss man sich neu anmelden.")
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(sec.encode()).digest()))
+
+
+FERNET = _fernet()
 LOCK = threading.Lock()
-SLOTS = {}  # profile -> {"driver", "lock", "last", "cache", "bv", "student"}
-TOKENS_FILE = os.path.join(DATA, "tokens.json")
+SESS = {}  # profile -> {"jwt", "bv", "student", "email", "lock", "last", "cache"}
+FIELDS = ("jwt", "bv", "student", "email")
 
 
-def _h(token):
-    return hashlib.sha256(token.encode()).hexdigest()
+def profile_of(email):
+    return hashlib.sha256(email.lower().encode()).hexdigest()[:20]
 
 
-def _load_tokens():
-    try:
-        with open(TOKENS_FILE) as f:
-            return json.load(f)
-    except Exception:
-        return {}
+def seal(s):
+    return FERNET.encrypt(json.dumps({k: s[k] for k in FIELDS}).encode()).decode()
 
 
-TOKENS = _load_tokens()  # sha256(token) -> {"profile", "email"}
-
-
-def _save_tokens():
-    tmp = TOKENS_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(TOKENS, f)
-    os.replace(tmp, TOKENS_FILE)
-
-
-def slot(profile):
+def session(data):
+    """Sitzung im Speicher holen oder aus dem Token wiederherstellen (nach einem Neustart)."""
+    p = profile_of(data["email"])
     with LOCK:
-        s = SLOTS.get(profile)
+        s = SESS.get(p)
         if not s:
-            s = SLOTS[profile] = {"driver": None, "lock": threading.Lock(), "last": time.time(), "cache": {}, "bv": None, "student": None}
+            s = SESS[p] = {**{k: data[k] for k in FIELDS}, "lock": threading.Lock(), "last": time.time(), "cache": {}}
         return s
-
-
-def drop_driver(s):
-    if s["driver"]:
-        quit_driver(s["driver"])
-    s["driver"] = s["bv"] = s["student"] = None
 
 
 def auth(header):
     token = (header or "").removeprefix("Bearer ").strip()
-    info = TOKENS.get(_h(token)) if token else None
-    if not info:
+    try:
+        data = json.loads(FERNET.decrypt(token.encode()))
+        assert all(k in data for k in FIELDS)
+    except (InvalidToken, ValueError, AssertionError):
         raise HTTPException(401, "Nicht angemeldet")
-    return token, info
+    return data, session(data)
 
 
-def reaper():
+def refresher():
+    """Schlüssel regelmäßig erneuern lassen, damit die Anmeldung nicht abläuft, solange der Server wach ist."""
     while True:
-        time.sleep(60)
-        for s in list(SLOTS.values()):
-            if s["driver"] and time.time() - s["last"] > IDLE and s["lock"].acquire(blocking=False):
+        time.sleep(REFRESH)
+        for p, s in list(SESS.items()):
+            if time.time() - s["last"] > KEEP:
+                with LOCK:
+                    SESS.pop(p, None)
+                continue
+            with s["lock"]:
                 try:
-                    drop_driver(s)
-                finally:
-                    s["lock"].release()
+                    sm_post(s, "api/login-status", {})
+                except HTTPException as e:
+                    if e.status_code == 401:
+                        with LOCK:
+                            SESS.pop(p, None)
+                except Exception:
+                    pass
 
 
-threading.Thread(target=reaper, daemon=True).start()
+threading.Thread(target=refresher, daemon=True).start()
+
 
 
 # ---------------------------------------------------------------- parsing
@@ -334,9 +387,6 @@ def build_homework(raw):
 
 
 def fetch_week(s, start):
-    d = s["driver"]
-    if not s["bv"]:
-        s["bv"], s["student"] = capture(d)
     d0 = dt.date.fromisoformat(start)
     today = dt.date.today()
     reqs = [
@@ -348,10 +398,10 @@ def fetch_week(s, start):
         {"moduleName": "classbook", "endpointName": "get-homework", "parameters": {"student": s["student"]}},
     ]
     try:
-        res = call(d, s["bv"], reqs)
+        res = call(s, reqs)
     except RuntimeError:
-        s["bv"], s["student"] = capture(d)  # Seite wurde aktualisiert: neue bundleVersion
-        res = call(d, s["bv"], reqs)
+        s["bv"] = discover_bv()  # Seite wurde aktualisiert: neue bundleVersion
+        res = call(s, reqs)
     res += [None] * (4 - len(res))
     if res[0] is None:
         raise HTTPException(502, "Stundenplan nicht geladen")
@@ -363,7 +413,7 @@ def fetch_week(s, start):
 # ---------------------------------------------------------------- api
 app = FastAPI(title="Stundenpack-Server")
 app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=["GET", "POST"],
-                   allow_headers=["Authorization", "Content-Type"])
+                   allow_headers=["Authorization", "Content-Type"], expose_headers=["X-Token"])
 
 
 @app.middleware("http")
@@ -390,69 +440,63 @@ def api_login(b: LoginBody):
     email = b.email.strip()
     if not email or not b.password:
         raise HTTPException(400, "E-Mail und Passwort angeben")
-    profile = hashlib.sha256(email.lower().encode()).hexdigest()[:20]
-    s = slot(profile)
-    with s["lock"]:
-        drop_driver(s)
-        # Immer frisch anmelden, damit das Passwort wirklich geprüft wird.
-        shutil.rmtree(os.path.join(DATA, "profiles", profile), ignore_errors=True)
-        d = make_driver(profile)
+    profile = profile_of(email)
+    pdir = os.path.join(DATA, "profiles", profile)
+    shutil.rmtree(pdir, ignore_errors=True)  # immer frisch anmelden, damit das Passwort wirklich geprüft wird
+    d = make_driver(profile)
+    try:
         try:
             ok, why = password_login(d, email, b.password)
         except Exception:
-            quit_driver(d)
             raise HTTPException(502, "Schulmanager nicht erreichbar")
         if not ok:
-            quit_driver(d)
             raise HTTPException(401, f"Schulmanager sagt: {why}" if why else "Anmeldung fehlgeschlagen")
-        s["driver"], s["last"], s["cache"] = d, time.time(), {}
-    token = secrets.token_urlsafe(32)
+        jwt = d.execute_script("return localStorage.getItem('jwt')")
+        if not jwt:
+            raise HTTPException(502, "Schulmanager-Schlüssel nicht gefunden")
+        bv, student = capture(d)
+    finally:
+        quit_driver(d)
+        shutil.rmtree(pdir, ignore_errors=True)
+    data = {"jwt": jwt, "bv": bv, "student": student, "email": email}
     with LOCK:
-        TOKENS[_h(token)] = {"profile": profile, "email": email}
-        _save_tokens()
-    return {"token": token, "email": email}
+        SESS.pop(profile, None)
+    s = session(data)
+    return {"token": seal(s), "email": email}
 
 
 @app.get("/api/week")
-def api_week(start: str, authorization: str = Header("")):
-    _, info = auth(authorization)
+def api_week(start: str, response: Response, authorization: str = Header("")):
+    data, s = auth(authorization)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start):
         raise HTTPException(400, "start=YYYY-MM-DD")
-    s = slot(info["profile"])
     with s["lock"]:
         s["last"] = time.time()
         hit = s["cache"].get(start)
         if hit and time.time() - hit[0] < TTL:
-            return hit[1]
-        if not s["driver"]:
-            s["driver"] = make_driver(info["profile"])
-            if not cookie_login(s["driver"]):
-                drop_driver(s)
-                raise HTTPException(401, "Sitzung abgelaufen, bitte neu anmelden")
-        try:
-            data = fetch_week(s, start)
-        except HTTPException as e:
-            if e.status_code == 401:
-                drop_driver(s)
-            raise
-        except Exception:
-            drop_driver(s)
-            raise HTTPException(502, "Schulmanager-Abruf fehlgeschlagen")
-        s["cache"][start] = (time.time(), data)
-        return data
+            out = hit[1]
+        else:
+            try:
+                out = fetch_week(s, start)
+            except HTTPException as e:
+                if e.status_code == 401:
+                    with LOCK:
+                        SESS.pop(profile_of(s["email"]), None)
+                raise
+            except Exception:
+                raise HTTPException(502, "Schulmanager-Abruf fehlgeschlagen")
+            s["cache"][start] = (time.time(), out)
+        if any(s[k] != data[k] for k in ("jwt", "bv")):
+            response.headers["X-Token"] = seal(s)  # erneuerter Schlüssel: App speichert den neuen Token
+        return out
 
 
 @app.post("/api/logout")
 def api_logout(authorization: str = Header("")):
-    token, info = auth(authorization)
+    try:
+        data, _ = auth(authorization)
+    except HTTPException:
+        return {"ok": True}
     with LOCK:
-        TOKENS.pop(_h(token), None)
-        _save_tokens()
-        still_used = any(v["profile"] == info["profile"] for v in TOKENS.values())
-    if not still_used:
-        s = slot(info["profile"])
-        with s["lock"]:
-            drop_driver(s)
-            s["cache"] = {}
-            shutil.rmtree(os.path.join(DATA, "profiles", info["profile"]), ignore_errors=True)
+        SESS.pop(profile_of(data["email"]), None)
     return {"ok": True}
